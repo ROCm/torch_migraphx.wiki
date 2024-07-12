@@ -428,7 +428,7 @@ print(out)
 print(mgx_out)
 ```
 
-Run this and verify that the two outputs are the same. Also, at this point circle back to the [usage section](https://github.com/ROCm/torch_migraphx/wiki/Developers-Guide/_edit#GettingStartedwithTorchMIGraphXDevelopement-Torch-MIGraphXUsageandEntrypoints) and examine the 2 entrypoints listed there. This above code block is a simplified version of what happens when those entrypoints (`lower_to_mgx`  and `torch.compile`) are used. There are a number of details that we ignore in this walkthrough for the sake of simplicity, but now you understand the core components of the pipeline that is invoked by those calls.
+Run this and verify that the two outputs are the same. Also, at this point circle back to the [usage section](https://github.com/ROCm/torch_migraphx/wiki/Developers-Guide#torch-migraphx-usage-and-entrypoints) and examine the 2 entrypoints listed there. This above code block is a simplified version of what happens when those entrypoints (`lower_to_mgx`  and `torch.compile`) are used. There are a number of details that we ignore in this walkthrough for the sake of simplicity, but now you understand the core components of the pipeline that is invoked by those calls.
 
 Let's examine the implementation of this final piece of the workflow.  The MGXModule class is implemented in [mgx_module.py](https://github.com/ROCm/torch_migraphx/blob/master/py/torch_migraphx/fx/mgx_module.py). Here are the core features of this class that you should look for in the code:
 
