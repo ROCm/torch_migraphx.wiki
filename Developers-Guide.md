@@ -300,4 +300,143 @@ interp.run()
 print(interp.program)
 ```
 
+```diff
+graph():
+- %x : [num_users=1] = placeholder[target=x]
+%param1 : [num_users=1] = get_attr[target=param1]
+! %add_1 : [num_users=1] = call_function[target=torch_migraphx.fx.tracer.acc_tracer.acc_ops.add](args = (), kwargs = {input: %x, other: %param1})
+%linear_weight : [num_users=1] = get_attr[target=linear.weight]
+%linear_bias : [num_users=1] = get_attr[target=linear.bias]
++ %linear_1 : [num_users=1] = call_function[target=torch_migraphx.fx.tracer.acc_tracer.acc_ops.linear](args = (), kwargs = {input: %add_1, weight: %linear_weight, bias: %linear_bias})
+%param2 : [num_users=1] = get_attr[target=param2]
+# %mul_1 : [num_users=1] = call_function[target=torch_migraphx.fx.tracer.acc_tracer.acc_ops.mul](args = (), kwargs = {input: %linear_1, other: %param2})
+@@ %relu_1 : [num_users=1] = call_function[target=torch_migraphx.fx.tracer.acc_tracer.acc_ops.relu](args = (), kwargs = {input: %mul_1, inplace: False}) @@
+return relu_1
 
+module: "main"
+@0 = @literal{ ... } -> float_type, {3, 5}, {5, 1}
+@1 = @literal{-0.0148876, -0.224566, 0.488997, -0.449717, 0.486762} -> float_type, {5}, {1}
+@2 = @literal{ ... } -> float_type, {5, 4}, {4, 1}
+@3 = @literal{ ... } -> float_type, {3, 4}, {4, 1}
+- x = @param:x -> float_type, {3, 4}, {4, 1}
+! @5 = add(x,@3) -> float_type, {3, 4}, {4, 1}
++ @6 = transpose[permutation={1, 0}](@2) -> float_type, {4, 5}, {1, 4}
++ @7 = multibroadcast[out_lens={4, 5},out_dyn_dims={}](@6) -> float_type, {4, 5}, {1, 4}
++ @8 = dot(@5,@7) -> float_type, {3, 5}, {5, 1}
++ @9 = multibroadcast[out_lens={3, 5},out_dyn_dims={}](@1) -> float_type, {3, 5}, {0, 1}
++ @10 = add(@8,@9) -> float_type, {3, 5}, {5, 1}
+# @11 = mul(@10,@0) -> float_type, {3, 5}, {5, 1}
+@@ @12 = relu(@11) -> float_type, {3, 5}, {5, 1} @@
+@13 = @return(@12)
+```
+
+Take some time to understand which converters are called and how each of the instructions is added in the generated migraphx program. The output above is manually color coded so make sure you fully understand how each torch node is translated to an migraphx instruction, or a set of migraphx instructions. Understanding this is key to implementing converters and contributing to this codebase.
+
+Studying the implemented converters, you can note a few key things:
+
+- Converters can be trivial where it is simply a one-to-one mapping to an migraphx op (eg. `relu`)
+- Some are one-to-one mappings but need to account for the fact that torch allows implicit broadcasting (eg, `add`, `mul`)
+    - In our particular example none of the operands for `add` and `mul` actually need broadcasting but in general this is allowed by torch and so it must be handled
+- Some converters can require a series of migraphx ops to implement the equivalent functionality (eg. linear)
+
+### Dynamo Translation
+Here is a modified backend definition that adds the interpreter into the mix.
+
+```
+import torch._dynamo as dynamo
+from torch._functorch.aot_autograd import aot_export_joint_simple
+from torch._guards import TracingContext
+from torch_migraphx.fx.fx2mgx import MGXInterpreter
+
+@dynamo.register_backend(name="my_backend")
+def test_backend(gm, example_inputs, **kwargs):
+    TracingContext.get().fake_mode.allow_non_fake_inputs = True
+    aten_gm = aot_export_joint_simple(gm, example_inputs, trace_joint=False)
+    print(aten_gm.graph)
+    interp = MGXInterpreter(aten_gm, example_inputs)
+    interp.run()
+    print(interp.program)
+    return aten_gm
+
+mod_dynamo = torch.compile(mod, backend="my_backend")
+mod_dynamo(in_x)
+```
+
+```
+graph():
+    %arg0_1 : [num_users=1] = placeholder[target=arg0_1]
+    %_param_constant0 : [num_users=1] = get_attr[target=_param_constant0]
+    %add : [num_users=1] = call_function[target=torch.ops.aten.add.Tensor](args = (%arg0_1, %_param_constant0), kwargs = {})
+    %_param_constant1 : [num_users=1] = get_attr[target=_param_constant1]
+    %t : [num_users=1] = call_function[target=torch.ops.aten.t.default](args = (%_param_constant1,), kwargs = {})
+    %_param_constant2 : [num_users=1] = get_attr[target=_param_constant2]
+    %addmm : [num_users=1] = call_function[target=torch.ops.aten.addmm.default](args = (%_param_constant2, %add, %t), kwargs = {})
+    %_param_constant3 : [num_users=1] = get_attr[target=_param_constant3]
+    %mul : [num_users=1] = call_function[target=torch.ops.aten.mul.Tensor](args = (%addmm, %_param_constant3), kwargs = {})
+    %relu : [num_users=1] = call_function[target=torch.ops.aten.relu.default](args = (%mul,), kwargs = {})
+    return (relu,)
+
+module: "main"
+@0 = @literal{ ... } -> float_type, {3, 5}, {5, 1}
+@1 = @literal{-0.298655, -0.145471, -0.311266, -0.279463, -0.389797} -> float_type, {5}, {1}
+@2 = @literal{ ... } -> float_type, {5, 4}, {4, 1}
+@3 = @literal{ ... } -> float_type, {3, 4}, {4, 1}
+arg0_1 = @param:arg0_1 -> float_type, {3, 4}, {4, 1}
+@5 = add(arg0_1,@3) -> float_type, {3, 4}, {4, 1}
+@6 = transpose[permutation={1, 0}](@2) -> float_type, {4, 5}, {1, 4}
+@7 = multibroadcast[out_lens={3, 4},out_dyn_dims={}](@5) -> float_type, {3, 4}, {4, 1}
+@8 = multibroadcast[out_lens={4, 5},out_dyn_dims={}](@6) -> float_type, {4, 5}, {1, 4}
+@9 = dot(@7,@8) -> float_type, {3, 5}, {5, 1}
+@10 = multibroadcast[out_lens={3, 5},out_dyn_dims={}](@1) -> float_type, {3, 5}, {0, 1}
+@11 = multibroadcast[out_lens={3, 5},out_dyn_dims={}](@9) -> float_type, {3, 5}, {5, 1}
+@12 = add(@10,@11) -> float_type, {3, 5}, {5, 1}
+@13 = mul(@12,@0) -> float_type, {3, 5}, {5, 1}
+@14 = relu(@13) -> float_type, {3, 5}, {5, 1}
+@15 = @return(@14)
+```
+
+Here, the nodes have not been color coded so it is a very good exercise to go through the torch graph and identify which migraphx instructions correspond to each node by examining the associated converters. Some notable things to highlight about aten converters are:
+
+- They ALWAYS point to an `acc_ops` converter
+    - This is because in PyTorch, `aten` ops are low-level implementations of the high-level torch API functions. For example, the high-level function `torch.add` will actually call the `aten.add` function "under the hood". This means that if we have support (ie. a converter exists) for a high-level op, we can just point these low-level ops to existing converters with the right arguments.
+- In general `aten` ops are implemented in C++ in torch, and don't usually support keyword arguments in the same way as the high-level ops. So in aten converters we have to rely on args and so the order of inputs arguments is important
+
+
+## Executing the MIGraphX Program
+We're almost at the finish line. We have a migraphx program, now all that's left to do is let MIGraphX do its magic on this parsed program and generate a compiled version of this program so we can execute it. Before diving into the implementation, lets complete the workflow for MyModule and see how to execute our custom model using migraphx.
+
+```
+mod = MyModule().eval()
+in_x = torch.randn(3, 4)
+out = mod(in_x)
+
+import torch_migraphx.fx.tracer.acc_tracer.acc_tracer as acc_tracer
+acc_traced = acc_tracer.trace(mod, [in_x])
+# print(acc_traced.graph)
+# acc_traced.graph.print_tabular()
+
+from torch_migraphx.fx.fx2mgx import MGXInterpreter
+interp = MGXInterpreter(acc_traced, [in_x])
+interp.run()
+# print(interp.program)
+
+from torch_migraphx.fx.mgx_module import MGXModule
+mgx_mod = MGXModule(interp.program, interp.get_input_names())
+mgx_out = mgx_mod(in_x)
+
+print(out)
+print(mgx_out)
+```
+
+Run this and verify that the two outputs are the same. Also, at this point circle back to the [usage section](https://github.com/ROCm/torch_migraphx/wiki/Developers-Guide/_edit#GettingStartedwithTorchMIGraphXDevelopement-Torch-MIGraphXUsageandEntrypoints) and examine the 2 entrypoints listed there. This above code block is a simplified version of what happens when those entrypoints (`lower_to_mgx`  and `torch.compile`) are used. There are a number of details that we ignore in this walkthrough for the sake of simplicity, but now you understand the core components of the pipeline that is invoked by those calls.
+
+Let's examine the implementation of this final piece of the workflow.  The MGXModule class is implemented in [mgx_module.py](https://github.com/ROCm/torch_migraphx/blob/master/py/torch_migraphx/fx/mgx_module.py). Here are the core features of this class that you should look for in the code:
+
+- `MGXModule` inherits from `torch.nn.Module` which allows objects of this class to be executed in the same manner as normal torch models (notice how we invoke `mgx_mod` in the same way as `mod`)
+- When a `MGXModule` object is initialized with a program (from the interpreter):
+    - Compile the program using the `program.compile` call provided by the migraphx python API
+    - Output buffers are also allocated so that they can be passed as parameters when we run the program (this allows us the keep the output tensor on the gpu) 
+- The code for actually running this model resides in the forward method as for all `torch.nn.Module` objects. Important details to note: 
+    - The `run_async` call is used to avoid unnecessary syncronizations
+    - The stream used for this async call is the default PyTorch stream. This is an important detail that prevents race conditions from happening when inputs to the `MGXModule` are outputs from other torch models, or vice versa. Eg. if a user is running a workflow where there is a series of models mod1 → mod2 → mod3 where mod1 and mod3 are regular torch models, but mod2 is a `MGXModule`, then an async call on different streams may not wait for outputs from mod1, and similarly mod3 will not wait for migraphx to write to the output buffers defined in mod2. 
+- There are some additional functions implemented to allow `MGXModule` objects to be saved in the same manner as normal torch models
